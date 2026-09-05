@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Ops Agent System</title>
+  <style>
+    body { font-family: Georgia, serif; background: #f4f0e8; color: #1c1a16; margin: 0; }
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 28px; }
+    textarea, button, input { font: inherit; }
+    pre { background: #fff; border: 1px solid #cfc6b6; padding: 12px; white-space: pre-wrap; min-height: 8rem; }
+    .card { background: #fff; border: 1px solid #cfc6b6; padding: 12px; margin-bottom: 10px; }
+    h1 { font-weight: 500; padding: 20px 28px 0; }
+  </style>
+</head>
+<body>
+  <h1>Ops Agent — approval queue &amp; run inspector</h1>
+  <main>
+    <section>
+      <h2>New customer message</h2>
+      <p>Seeded orders use fake names (synthetic). Try: refund ORD-1001 ($18), refund ORD-1003 ($189), or an angry complaint.</p>
+      <textarea id="msg" rows="5" style="width:100%">I need a refund for ORD-1003, the chair arrived damaged.</textarea>
+      <p><button id="send">Submit</button></p>
+      <h2>Pending approvals</h2>
+      <div id="queue"></div>
+    </section>
+    <section>
+      <h2>Run inspector</h2>
+      <input id="runId" placeholder="run id" style="width:70%" />
+      <button id="load">Load trace</button>
+      <pre id="trace">Select a run.</pre>
+    </section>
+  </main>
+  <script>
+    const queue = document.getElementById("queue");
+    const trace = document.getElementById("trace");
+    const runId = document.getElementById("runId");
+
+    function show(el, text) { el.textContent = text; }
+
+    async function refresh() {
+      const rows = await (await fetch("/approvals")).json();
+      queue.replaceChildren();
+      if (!rows.length) {
+        const p = document.createElement("p");
+        p.textContent = "No paused runs.";
+        queue.appendChild(p);
+        return;
+      }
+      for (const row of rows) {
+        const card = document.createElement("div");
+        card.className = "card";
+        const p = document.createElement("p");
+        const amount = row.state.resolution && row.state.resolution.amount;
+        p.textContent = row.run_id + " — $" + amount + " — " + (row.state.message || "");
+        const yes = document.createElement("button");
+        yes.textContent = "Approve";
+        const no = document.createElement("button");
+        no.textContent = "Reject";
+        yes.onclick = () => decide(row.run_id, true);
+        no.onclick = () => decide(row.run_id, false);
+        const inspect = document.createElement("button");
+        inspect.textContent = "Inspect";
+        inspect.onclick = () => { runId.value = row.run_id; loadTrace(row.run_id); };
+        card.append(p, yes, no, inspect);
+        queue.appendChild(card);
+      }
+    }
+
+    async function decide(id, approved) {
+      await fetch("/runs/" + id + "/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved }),
+      });
+      await refresh();
+      loadTrace(id);
+    }
+
+    async function loadTrace(id) {
+      const data = await (await fetch("/runs/" + id)).json();
+      show(trace, JSON.stringify(data, null, 2));
+    }
+
+    document.getElementById("send").onclick = async () => {
+      const res = await fetch("/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: document.getElementById("msg").value }),
+      });
+      const data = await res.json();
+      runId.value = data.run_id;
+      show(trace, JSON.stringify(data, null, 2));
+      refresh();
+    };
+    document.getElementById("load").onclick = () => loadTrace(runId.value);
+    refresh();
+  </script>
+</body>
+</html>
