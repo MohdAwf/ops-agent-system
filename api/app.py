@@ -9,7 +9,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-from agents.graph import get_trace, list_pending, resume_run, start_run
+from agents.graph import NotPending, decide_run, get_trace, list_pending, start_run
 from mock_backend.db import init_db
 from tools.commerce import set_db
 
@@ -63,9 +63,11 @@ def approvals():
 @app.post("/runs/{run_id}/decision")
 def decide(run_id: str, body: DecisionBody):
     try:
-        return resume_run(run_id, None, approved=body.approved, db_path=DB)
+        return decide_run(run_id, body.approved, db_path=DB)
     except KeyError:
         raise HTTPException(404, "run not found") from None
+    except NotPending:
+        raise HTTPException(409, "this run is not waiting for a decision") from None
 
 
 @app.get("/runs/{run_id}")

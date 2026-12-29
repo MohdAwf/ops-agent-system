@@ -31,12 +31,12 @@ def process_refund(order_id: str, amount: float, reason: str) -> dict:
     if not row:
         conn.close()
         return {"ok": False, "error": "order_not_found"}
-    if row["refunded"]:
-        conn.close()
-        return {"ok": False, "error": "already_refunded"}
-    conn.execute("UPDATE orders SET refunded = 1, status = 'refunded' WHERE id = ?", (order_id,))
+    # The condition is part of the UPDATE, so two calls at once refund only once.
+    done = conn.execute("UPDATE orders SET refunded = 1, status = 'refunded' WHERE id = ? AND refunded = 0", (order_id,)).rowcount
     conn.commit()
     conn.close()
+    if not done:
+        return {"ok": False, "error": "already_refunded"}
     return {"ok": True, "order_id": order_id, "amount": amount, "reason": reason}
 
 

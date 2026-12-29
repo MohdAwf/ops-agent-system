@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from agents.graph import classify, start_run
+from agents.graph import NotPending, classify, decide_run, get_trace, start_run
 from mock_backend.db import init_db
 from tools.commerce import order_lookup, process_refund, set_db
 
@@ -77,3 +77,44 @@ def test_health():
     from api.app import app
 
     assert TestClient(app).get("/health").json()["ok"] is True
+
+
+@pytest.mark.parametrize("message", ["Thanks, ORD-1001 is a lovely mug!", "I do not want a refund for ORD-1001", "Please don't give me a refund, ORD-1001 is fine"])
+def test_no_refund_unless_asked(db, message):
+    out = start_run(message, db_path=db)
+    assert out["state"]["resolution"]["type"] == "handoff"
+    assert order_lookup("ORD-1001")["refunded"] == 0
+
+
+def test_approval_continues_from_saved_state(db):
+    paused = start_run("Refund ORD-1003", db_path=db)
+    out = decide_run(paused["run_id"], True, db_path=db)  # a new connection, as after a restart
+    assert out["state"]["resolution"]["type"] == "refund"
+    assert order_lookup("ORD-1003")["refunded"] == 1
+    nodes = [s["node"] for s in get_trace(paused["run_id"], db)["steps"]]
+    assert nodes.count("intake") == 1 and nodes.count("order_lookup") == 1
+
+
+def test_rejected_refund_cannot_be_approved_later(db):
+    run_id = start_run("Refund ORD-1003", db_path=db)["run_id"]
+    assert decide_run(run_id, False, db_path=db)["state"]["resolution"]["type"] == "rejected"
+    with pytest.raises(NotPending):
+        decide_run(run_id, True, db_path=db)
+    assert order_lookup("ORD-1003")["refunded"] == 0
+
+
+def test_only_one_decision_counts(db):
+    run_id = start_run("Refund ORD-1003", db_path=db)["run_id"]
+    decide_run(run_id, True, db_path=db)
+    with pytest.raises(NotPending):
+        decide_run(run_id, True, db_path=db)
+
+
+def test_api_refuses_a_second_decision():
+    from api.app import app
+
+    client = TestClient(app)
+    run = client.post("/runs", json={"message": "Refund ORD-1003"}).json()
+    url = f"/runs/{run['run_id']}/decision"
+    assert client.post(url, json={"approved": False}).status_code == 200
+    assert client.post(url, json={"approved": True}).status_code == 409

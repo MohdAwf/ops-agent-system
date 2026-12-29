@@ -20,6 +20,13 @@ THRESHOLD = 50.0
 ANGER = ("furious", "angry", "unacceptable", "lawsuit", "worst", "terrible", "never again")
 
 
+NO_REFUND = re.compile(r"\b(?:do not|don't|dont|didn't|did not|never|no)\s+(?:\w+\s+){0,3}(?:refund|money back)")
+
+
+class NotPending(Exception):
+    """The run is not waiting for a decision."""
+
+
 def _conn(path: str) -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
@@ -46,7 +53,7 @@ def classify(message: str) -> dict:
     intent = "other"
     if any(w in text for w in ANGER) or "complain" in text:
         intent = "escalation"
-    elif "refund" in text or "money back" in text:
+    elif ("refund" in text or "money back" in text) and not NO_REFUND.search(text.replace("\u2019", "'")):
         intent = "refund"
     elif "where" in text or "status" in text or "ship" in text:
         intent = "order_status"
@@ -70,8 +77,8 @@ def _trace(conn, run_id: str, node: str, **kwargs) -> None:
             json.dumps(kwargs.get("result")),
             kwargs.get("summary"),
             kwargs.get("latency_ms", 0),
-            kwargs.get("tokens", 12),
-            kwargs.get("cost_usd", 0.0002),
+            kwargs.get("tokens", 0),
+            kwargs.get("cost_usd", 0),
         ),
     )
     conn.commit()
@@ -89,19 +96,10 @@ def _save(conn, run_id: str, status: str, state: dict) -> None:
 
 
 def start_run(message: str, db_path: str = "data/ops.db") -> dict:
+    """Run a new message until it finishes or needs a person."""
     run_id = str(uuid.uuid4())
     state = {"message": message, "entities": {}, "order": None, "resolution": None}
-    return resume_run(run_id, state, approved=None, db_path=db_path)
-
-
-def resume_run(run_id: str, state: dict | None, approved: bool | None, db_path: str = "data/ops.db") -> dict:
     conn = _conn(db_path)
-    if state is None:
-        row = conn.execute("SELECT state FROM runs WHERE id = ?", (run_id,)).fetchone()
-        if not row:
-            conn.close()
-            raise KeyError(run_id)
-        state = json.loads(row["state"])
 
     t0 = time.perf_counter()
     entities = classify(state["message"])
@@ -159,8 +157,18 @@ def resume_run(run_id: str, state: dict | None, approved: bool | None, db_path: 
         conn.close()
         return {"run_id": run_id, "status": "completed", "state": state}
 
+    # Money moves only when the customer asked for it. Anything else goes to the team.
+    if entities["intent"] != "refund":
+        conn.commit()
+        ticket = call_with_retry(create_ticket, order_id=order["id"], summary=f"Question about {order['id']}: {entities['reason']}")
+        state["resolution"] = {"type": "handoff", "ticket": ticket}
+        _trace(conn, run_id, "handoff", tool="create_ticket", args={"order_id": order["id"]}, result=ticket, summary="passed to the team")
+        _save(conn, run_id, "completed", state)
+        conn.close()
+        return {"run_id": run_id, "status": "completed", "state": state}
+
     amount = float(order["total"])
-    if amount >= THRESHOLD and approved is None:
+    if amount >= THRESHOLD:
         state["resolution"] = {
             "type": "awaiting_approval",
             "amount": amount,
@@ -171,16 +179,39 @@ def resume_run(run_id: str, state: dict | None, approved: bool | None, db_path: 
         conn.close()
         return {"run_id": run_id, "status": "awaiting_approval", "state": state}
 
-    if approved is False:
+    return _refund(conn, run_id, state, amount, auto=True)
+
+
+def decide_run(run_id: str, approved: bool, db_path: str = "data/ops.db") -> dict:
+    """Continue a paused run from its saved state. Each run can be decided once."""
+    conn = _conn(db_path)
+    row = conn.execute("SELECT state FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise KeyError(run_id)
+    # One UPDATE claims the run, so two people pressing Approve cannot both win.
+    claimed = conn.execute("UPDATE runs SET status = 'deciding' WHERE id = ? AND status = 'awaiting_approval'", (run_id,)).rowcount
+    conn.commit()
+    if not claimed:
+        conn.close()
+        raise NotPending(run_id)
+    state = json.loads(row["state"])
+    _trace(conn, run_id, "decision", summary="approved" if approved else "rejected")
+    if not approved:
         state["resolution"] = {"type": "rejected", "reply": "Human rejected the refund."}
         _save(conn, run_id, "completed", state)
         conn.close()
         return {"run_id": run_id, "status": "completed", "state": state}
+    return _refund(conn, run_id, state, float(state["resolution"]["amount"]), auto=False)
 
+
+def _refund(conn: sqlite3.Connection, run_id: str, state: dict, amount: float, auto: bool) -> dict:
     conn.commit()
-    refund = call_with_retry(process_refund, order_id=order["id"], amount=amount, reason=entities["reason"])
-    state["resolution"] = {"type": "refund", "refund": refund, "auto": amount < THRESHOLD}
-    _trace(conn, run_id, "resolution", tool="process_refund", args={"amount": amount}, result=refund, summary="refund")
+    reason = state["entities"]["reason"]
+    refund = call_with_retry(process_refund, order_id=state["order"]["id"], amount=amount, reason=reason)
+    kind = "refund" if refund.get("ok") else "refund_failed"
+    state["resolution"] = {"type": kind, "refund": refund, "auto": auto}
+    _trace(conn, run_id, "resolution", tool="process_refund", args={"amount": amount}, result=refund, summary=kind)
     _save(conn, run_id, "completed", state)
     conn.close()
     return {"run_id": run_id, "status": "completed", "state": state}

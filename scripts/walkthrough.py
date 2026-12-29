@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from agents.graph import get_trace, resume_run, start_run
+from agents.graph import decide_run, get_trace, start_run
 from mock_backend.db import init_db
 from tools.commerce import set_db
 
@@ -20,7 +20,7 @@ def main() -> None:
     for name, msg in cases:
         out = start_run(msg, db)
         if out["status"] == "awaiting_approval":
-            out = resume_run(out["run_id"], None, approved=True, db_path=db)
+            out = decide_run(out["run_id"], True, db_path=db)
         trace = get_trace(out["run_id"], db)
         print("===", name, out["status"], "===")
         print("resolution:", out["state"].get("resolution"))
