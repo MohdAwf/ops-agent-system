@@ -11,15 +11,18 @@ stateDiagram-v2
   [*] --> Intake
   Intake --> Escalation: complaint
   Intake --> Lookup: has an order number
+  Intake --> [*]: asks for the order number
   Lookup --> Resolution: order found
   Lookup --> Escalation: tool failed twice
   Resolution --> Person: refund of $50 or more
   Resolution --> [*]: refund under $50, or a status reply
+  Resolution --> Handoff: not asking for a refund
+  Handoff --> [*]: ticket for the team
   Person --> Resolution: approve or reject
   Escalation --> [*]
 ```
 
-**A refund moves money, so approval is a stop in the graph, not an instruction in a prompt.** The full state is saved in SQLite before the refund tool can run. Approving loads that state and continues from there, even after a restart.
+**A refund moves money, so approval is a stop in the graph, not an instruction in a prompt.** The full state is saved in SQLite before the refund tool can run. Approving loads that state and goes straight to the refund, even after a restart. Each paused refund can be decided once: a rejected one cannot be approved later, and two people pressing Approve cannot refund twice.
 
 The graph is written out in plain Python in the style of LangGraph: named nodes, conditional edges, checkpoints.
 
@@ -37,7 +40,7 @@ uvicorn api.app:app --port 8090              # http://localhost:8090
 
 ## Limits
 
-- Messages are sorted by fixed rules, so the demo and its 11 tests need no key. A model can replace that one function.
+- Messages are sorted by fixed rules, so the demo and its 18 tests need no key. A model can replace that one function.
 - There is no real payment provider and no sign-in on the approval page.
 - Customers and orders are made up.
 
