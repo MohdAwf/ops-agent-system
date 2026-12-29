@@ -1,50 +1,46 @@
 # Ops Agent System
 
-A multi-agent e-commerce support pipeline: classify the ticket, look up a seeded order, auto-refund under $50, pause for a human when the refund is $50+, and escalate angry complaints to an internal summary.
+A support agent that refunds small orders by itself, waits for a person on large ones, and passes angry messages to the team.
 
-The graph is a LangGraph-style state machine (named nodes, conditional edges, SQLite checkpoints) implemented explicitly so it stays stable on Python 3.13. Mock LLM classification is deterministic from the message so the demo and tests run without API keys.
+![A $189 refund paused in the approval queue, with its saved state](docs/screenshot.png)
 
-Customer names in the seed database are synthetic.
-
-## Architecture
+## How it works
 
 ```mermaid
 stateDiagram-v2
   [*] --> Intake
-  Intake --> Escalation: anger / complaint
-  Intake --> Lookup: has order id
-  Intake --> [*]: missing order id
-  Lookup --> Resolution: found
+  Intake --> Escalation: complaint
+  Intake --> Lookup: has an order number
+  Lookup --> Resolution: order found
   Lookup --> Escalation: tool failed twice
-  Resolution --> HITL: refund >= $50
-  Resolution --> [*]: auto refund or status reply
-  HITL --> Resolution: approve / reject
+  Resolution --> Person: refund of $50 or more
+  Resolution --> [*]: refund under $50, or a status reply
+  Person --> Resolution: approve or reject
   Escalation --> [*]
 ```
 
-Human-in-the-loop matters because `process_refund` is a side-effecting tool. Checkpointing writes the full state before that tool runs; Approve reloads the row and continues. That is the interview story: risky actions are interrupts, not prompts that "usually" behave.
+**A refund moves money, so approval is a stop in the graph, not an instruction in a prompt.** The full state is saved in SQLite before the refund tool can run. Approving loads that state and continues from there, even after a restart.
 
-## Walkthrough (real mock runs)
+The graph is written out in plain Python in the style of LangGraph: named nodes, conditional edges, checkpoints.
 
-Run `python scripts/walkthrough.py`. Typical traces:
-
-1. **Small refund** — `Please refund ORD-1001…` → intake=refund → lookup $18 → auto `process_refund` → completed.
-2. **Large refund** — `Refund ORD-1003…` → intake=refund → lookup $189 → status `awaiting_approval` → human Approve → `process_refund`.
-3. **Escalation** — furious message about ORD-1017 → intake=escalation → `create_ticket` with an internal summary, no customer-facing "we refunded you".
-
-## Setup
+## Run it
 
 ```bash
-python -m venv .venv
-.venv\Scripts\activate
+git clone https://github.com/MohdAwf/ops-agent-system.git
+cd ops-agent-system
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn api.app:app --reload --port 8090
+pytest
+python scripts/walkthrough.py                # three sample runs
+uvicorn api.app:app --port 8090              # http://localhost:8090
 ```
 
-Open http://localhost:8090
+## Limits
 
-## Known limitations
+- Messages are sorted by fixed rules, so the demo and its 11 tests need no key. A model can replace that one function.
+- There is no real payment provider and no sign-in on the approval page.
+- Customers and orders are made up.
 
-- No real payment gateway or SSO on the approval UI
-- No SLA timers or paging
-- Classification is a mocked/deterministic extractor unless you wire an LLM later
+**Built with:** Python, FastAPI, SQLite, pytest, Docker
+
+By [Mohamed Awf Bobber](https://github.com/MohdAwf)
